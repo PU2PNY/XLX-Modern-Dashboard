@@ -1,0 +1,50 @@
+--- a/api/presence.php
++++ b/api/presence.php
+@@ -2,6 +2,38 @@
+ declare(strict_types=1);
+ require_once __DIR__ . '/common.php';
+ require_once __DIR__ . '/radioid-current-alias.php';
++
++/* XLX026_VISUAL_PRESENCE_5S: panel only; never modifies reflector state. */
++function xlx_presence_visual_calls(array $rows, ?array $snapshot, float $now): array {
++    $normal=array_values(array_unique(array_column($rows,'callsign')));
++    if (!$snapshot || !is_numeric($snapshot['updated_at']??null) ||
++        !is_numeric($snapshot['started_at']??null) || !is_array($snapshot['seen']??null) ||
++        $now-(float)$snapshot['updated_at']>2.5 || (float)$snapshot['updated_at']>$now+2 ||
++        $now-(float)$snapshot['started_at']<5) return $normal;
++    $supported=['D-STAR/DExtra','D-STAR/DPlus','D-STAR/DCS','DMR','C4FM/YSF','Icom G3','IMRS','XLX Interlink'];
++    $identities=[];
++    foreach ($rows as $r) {
++        $key=$r['protocol'].'|'.$r['ip'];
++        $identities[$key][$r['callsign'].'|'.$r['suffix']]=true;
++    }
++    $calls=[];
++    foreach ($rows as $r) {
++        $key=$r['protocol'].'|'.$r['ip'];
++        $at=$snapshot['seen'][$key]??null;
++        // Ambiguity/shared addresses and unobserved protocols retain authoritative state.
++        $tracked=in_array($r['protocol'],$supported,true) && count($identities[$key])===1 &&
++            is_numeric($at) && (float)$at<=$now+2;
++        if (!$tracked || $now-(float)$at<=5.0) $calls[$r['callsign']]=true;
++    }
++    return array_keys($calls);
++}
++function xlx_presence_visual_snapshot(): ?array {
++    $p='/run/xlx026-panel-presence/last.json';
++    if (!is_readable($p) || filesize($p)>524288) return null;
++    $raw=@file_get_contents($p);
++    $d=is_string($raw)?json_decode($raw,true):null;
++    return is_array($d)?$d:null;
++}
+ 
+ function xlx_presence_compute(string $xml, string $log, int $stamp, int $now): array {
+     $rows = [];
+@@ -35,7 +67,7 @@
+     foreach ($rows as &$row) xlx026_current_radioid_call($row);
+     unset($row);
+     $rows=public_connections($rows,xlxd_self_addresses());
+-    $calls=array_values(array_unique(array_column($rows,'callsign')));
++    $calls=xlx_presence_visual_calls($rows,xlx_presence_visual_snapshot(),microtime(true));
+     sort($calls,SORT_STRING);
+     return ['ok'=>true,'calls'=>$calls,'connected_count'=>count($rows)];
+ }
