@@ -1,0 +1,140 @@
+--- a/assets/app.js
++++ b/assets/app.js
+@@ -1381,6 +1381,48 @@
+ }
+ /* /XLX026_REFLETORES_COMPLETO_V2B */
+ 
++/* XLX026_PRESENCE_FAST_V1: independent of the full history refresh. */
++let xlx026Presence=null,xlx026PresenceTimer=null,xlx026PresenceRunning=false;
++function xlx026PresenceApply(d){
++ if(page!=='ao-vivo'||!xlx026Presence||Date.now()-xlx026Presence.at>4000)return;
++ const calls=xlx026Presence.calls;
++ for(const row of (d.history||[]))row.online=calls.has(xlx026BaseCall(row.callsign));
++ d.connected_count=xlx026Presence.count;
++}
++async function xlx026PresenceTick(){
++ if(page!=='ao-vivo'||document.hidden||xlx026PresenceRunning)return;
++ xlx026PresenceRunning=true;
++ const controller=new AbortController();
++ const timeout=setTimeout(()=>controller.abort(),2500);
++ try{
++  const r=await fetch('api/presence.php',{cache:'no-store',signal:controller.signal});
++  const d=await r.json();
++  if(!r.ok||!d.ok||!Array.isArray(d.calls)||!Number.isInteger(d.connected_count))throw Error();
++  const signature=d.calls.slice().sort().join(',')+'|'+d.connected_count;
++  const changed=xlx026Presence?.signature!==signature;
++  xlx026Presence={calls:new Set(d.calls.map(xlx026BaseCall)),count:d.connected_count,signature,at:Date.now()};
++  if(changed&&lastData&&!document.hidden){
++   xlx026PresenceApply(lastData);
++   $('#headerConnected').textContent=lastData.connected_count;
++   xlx026HistoryQuickSignature='';
++   xlx026RenderHistory(lastData);
++  }
++ }catch(e){/* retain last known presence; full status remains the fallback */}
++ finally{
++  clearTimeout(timeout);
++  xlx026PresenceRunning=false;
++  if(!document.hidden)xlx026PresenceTimer=setTimeout(xlx026PresenceTick,1000);
++ }
++}
++if(page==='ao-vivo'){
++ document.addEventListener('visibilitychange',()=>{
++  clearTimeout(xlx026PresenceTimer);
++  xlx026PresenceTimer=null;
++  if(!document.hidden)xlx026PresenceTick();
++ });
++ if(!document.hidden)xlx026PresenceTimer=setTimeout(xlx026PresenceTick,0);
++}
++/* /XLX026_PRESENCE_FAST_V1 */
+ let xlx026HistorySignature='';
+ let xlx026HistoryQuickSignature='';
+ let xlx026HistoryRenderedAt=0;
+@@ -1424,7 +1466,7 @@
+  setTimeout(()=>xlx026EnableRepeaterButtons(rows),0);
+  return true;
+ }
+-function render(d){lastData=d;$('#syncState').textContent='Ao vivo';updateTitle(d);trackConnectedCountVoice(d);
++function render(d){xlx026PresenceApply(d);lastData=d;$('#syncState').textContent='Ao vivo';updateTitle(d);trackConnectedCountVoice(d);
+  xlx026IndexGatewayLocalMeta(d);
+  xlx026RefreshDistances(false);
+  if(page==='ao-vivo'){ xlx026LoadAprsPresence(); $('#headerConnected').textContent=d.connected_count; if(lastLiveVisualSignature===null){ $('#headerActive').textContent=d.active_count; $('#widgetCount').textContent=d.active_count?`${d.active_count} no ar`:'Standby'; } const active=Object.values(d.modules).filter(m=>m.transmission); const newest=[...d.history].sort((a,b)=>b.started_at-a.started_at)[0]||null; const standModule=Object.values(d.modules)[0];
+--- /dev/null
++++ b/api/presence.php
+@@ -0,0 +1,77 @@
++<?php
++declare(strict_types=1);
++require_once __DIR__ . '/common.php';
++require_once __DIR__ . '/radioid-current-alias.php';
++
++function xlx_presence_compute(string $xml, string $log, int $stamp, int $now): array {
++    $rows = [];
++    foreach (node_blocks($xml) as $b) {
++        [$call,$suffix] = split_call_suffix(tag_value($b,'Callsign'));
++        if (!$call) continue;
++        $protocol = protocol_label(tag_value($b,'Protocol'));
++        $module = strtoupper(substr(trim(tag_value($b,'LinkedModule')),0,1)) ?: '?';
++        if ($module === '?' && $protocol === 'DMR') $module = 'C';
++        $rows[] = ['callsign'=>$call,'suffix'=>$suffix,'protocol'=>$protocol,'module'=>$module,'ip'=>tag_value($b,'IP'),'via'=>tag_value($b,'Via'),'peer'=>tag_value($b,'Peer'),'connected_at'=>strtotime(tag_value($b,'ConnectTime'))?:0,'last_activity'=>strtotime(tag_value($b,'LastHeardTime'))?:0];
++    }
++    $tz = new DateTimeZone('America/Sao_Paulo');
++    $year = (new DateTimeImmutable('@'.$now))->setTimezone($tz)->format('Y');
++    foreach (explode("\n",$log) as $line) {
++        if (!preg_match('/^(\d{1,2} [A-Za-z]{3}, \d{2}:\d{2}:\d{2}): (New client|Client)\s+([A-Z0-9]+)(?:\s+([A-Z0-9]+))?\s+at\s+([0-9A-Fa-f:.]+)\s+(added|removed) with protocol\s+([A-Za-z0-9+_-]+)(?: on module\s+([A-Z]))?\s*$/D',trim($line),$m)) continue;
++        $time = DateTimeImmutable::createFromFormat('!Y d M, H:i:s',$year.' '.$m[1],$tz);
++        if (!$time) continue;
++        $at = $time->getTimestamp();
++        if ($at > $now+2 && $time->format('m') === '12') $at = $time->modify('-1 year')->getTimestamp();
++        if ($at < $stamp || $at > $now+2) continue;
++        $call=norm_call($m[3]); $suffix=strtoupper($m[4]??''); $ip=$m[5]; $protocol=protocol_label($m[7]); $module=$m[8]??'?';
++        if (!$call || !filter_var($ip,FILTER_VALIDATE_IP)) continue;
++        if ($m[6]==='removed') {
++            $rows=array_values(array_filter($rows,static fn($r)=>!($r['callsign']===$call && $r['suffix']===$suffix && $r['ip']===$ip && $r['protocol']===$protocol && ($module==='?' || $r['module']==='?' || $r['module']===$module))));
++        } else {
++            $exists=false;
++            foreach($rows as $r) if ($r['callsign']===$call && $r['suffix']===$suffix && $r['ip']===$ip && $r['protocol']===$protocol && ($module==='?' || $r['module']==='?' || $r['module']===$module)) {$exists=true;break;}
++            if (!$exists) $rows[]=['callsign'=>$call,'suffix'=>$suffix,'protocol'=>$protocol,'module'=>$module,'ip'=>$ip,'via'=>'','peer'=>'','connected_at'=>$at,'last_activity'=>$at];
++        }
++    }
++    foreach ($rows as &$row) xlx026_current_radioid_call($row);
++    unset($row);
++    $rows=public_connections($rows,xlxd_self_addresses());
++    $calls=array_values(array_unique(array_column($rows,'callsign')));
++    sort($calls,SORT_STRING);
++    return ['ok'=>true,'calls'=>$calls,'connected_count'=>count($rows)];
++}
++
++function xlx_presence_read(): array {
++    $path=cfg()['xml_path'];
++    clearstatcache(true,$path);
++    $stamp=filemtime($path);
++    $now=time();
++    if (!$stamp || $now-$stamp>35) throw new RuntimeException('snapshot unavailable');
++    $xml=xlx_read_complete_xml($path);
++    clearstatcache(true,$path);
++    if (filemtime($path)!==$stamp) throw new RuntimeException('snapshot changed');
++    $f=fopen('/var/log/xlx.log','rb');
++    if (!$f) throw new RuntimeException('log unavailable');
++    $size=fstat($f)['size'];
++    $offset=max(0,$size-131072);
++    fseek($f,$offset);
++    if ($offset) fgets($f);
++    $log=stream_get_contents($f,131072);
++    fclose($f);
++    if (!is_string($log)) throw new RuntimeException('log unavailable');
++    $end=strrpos($log,"\n");
++    $log=$end===false?'':substr($log,0,$end+1);
++    // Refuse an incomplete/stale log window instead of reporting false offline.
++    if ($offset && preg_match('/^(\d{1,2} [A-Za-z]{3}, \d{2}:\d{2}:\d{2}):/m',$log,$first)) {
++        $tz=new DateTimeZone('America/Sao_Paulo');
++        $year=(new DateTimeImmutable('@'.$now))->setTimezone($tz)->format('Y');
++        $firstAt=DateTimeImmutable::createFromFormat('!Y d M, H:i:s',$year.' '.$first[1],$tz);
++        if ($firstAt && $firstAt->getTimestamp()>$stamp+1 && $firstAt->getTimestamp()<=$now+2) throw new RuntimeException('log window incomplete');
++    }
++    return xlx_presence_compute($xml,$log,$stamp,$now);
++}
++if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
++    header('Content-Type: application/json; charset=utf-8');
++    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
++    try { echo json_encode(xlx_presence_read(),JSON_THROW_ON_ERROR); }
++    catch(Throwable $e) { http_response_code(503); echo '{"ok":false}'; }
++}
