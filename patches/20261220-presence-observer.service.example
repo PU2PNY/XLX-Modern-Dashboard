@@ -1,0 +1,28 @@
+[Unit]
+Description=XLX026 panel visual presence observer (passive only)
+After=network-online.target xlxd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+Environment=XLX_PRESENCE_SERVER=REPLACE_WITH_REFLECTOR_BIND_IPV4
+ExecStart=/usr/bin/python3 /opt/xlx026-backups/panel-presence-observer/observer.py
+RuntimeDirectory=xlx026-panel-presence
+RuntimeDirectoryMode=0750
+UMask=0027
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX
+MemoryMax=40M
+TasksMax=8
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
